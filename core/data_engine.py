@@ -1,85 +1,64 @@
-import os
 from pathlib import Path
 import pandas as pd
-import tushare as ts
 from typing import List
 from .payload import FinancialPayload
+from .downloader import TushareDownloader
 
 
 class DataEngine:
     """
-    Handles Tushare data ingestion, local caching, and MultiIndex alignment.
+    数据处理引擎：负责从本地缓存或通过 Downloader 读取原始数据，
+    在内存中清洗并组装成带有 MultiIndex 的 FinancialPayload 数据总线。
+    现在支持在组装过程中自动合并股票名称。
     """
 
     def __init__(self, cache_dir: str = "./raw_data"):
-        token = os.getenv("TUSHARE_TOKEN")
-        if not token:
-            raise ValueError("TUSHARE_TOKEN not set. Please check your .env file.")
-        ts.set_token(token)
-        self.pro = ts.pro_api()
-
-        # 确保缓存目录存在
-        # TODO: 手动创建目录
         self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        # 初始化专门的下载器实例
+        self.downloader = TushareDownloader(cache_dir=cache_dir)
 
-    def _fetch_and_save(self, ts_code: str, table_name: str) -> pd.DataFrame:
-        """从 Tushare 下载原始数据，并原样保存到本地 CSV"""
-        print(f"  [Network] Downloading {table_name} for {ts_code} from Tushare...")
-
-        if table_name == 'income':
-            df = self.pro.income(ts_code=ts_code, fields='ts_code,end_date,total_revenue,n_income')
-        elif table_name == 'balancesheet':
-            df = self.pro.balancesheet(ts_code=ts_code,
-                                       fields='ts_code,end_date,total_assets,total_hldr_eqy_exc_min_int')
-        else:
-            raise ValueError(f"Unsupported table: {table_name}")
-
-        # 原始数据原样保存
-        if not df.empty:
-            file_path = self.cache_dir / f"{ts_code}_{table_name}.csv"
-            df.to_csv(file_path, index=False, encoding="utf-8-sig")
-
-        return df
+        # --- 新增：初始化时即加载基础信息数据 ---
+        # 仿照财务数据，如果本地没有则会自动下载，有则读取
+        self.basic_info = self.downloader.download_stock_basic()
+        # 构建一个 ts_code -> name 的快速映射字典，方便后续填充
+        self.name_map = self.basic_info.set_index('ts_code')['name'].to_dict()
 
     def _get_raw_data(self, ts_code: str, table_name: str, force_download: bool) -> pd.DataFrame:
-        """核心路由：决定是从本地读，还是去 Tushare 抓"""
+        """核心路由：决定是从本地 CSV 读取，还是调用下载器获取新数据"""
         file_path = self.cache_dir / f"{ts_code}_{table_name}.csv"
 
-        # 如果强制下载，或者本地文件不存在，则触发下载
         if force_download or not file_path.exists():
-            return self._fetch_and_save(ts_code, table_name)
+            # 委托给 Downloader 进行网络请求和落盘
+            return self.downloader.download_financials(ts_code, table_name)
 
-        # 否则，直接读取本地原始数据
-        # print(f"  [Local] Reading {table_name} for {ts_code} from cache...")
         return pd.read_csv(file_path)
 
     def build_payload(self, ts_codes: List[str], force_download: bool = False) -> FinancialPayload:
         """
-        构建数据总线。这是用户调用的主入口。
-        控制参数 force_download 决定了是否覆盖本地缓存。
+        组装数据总线。核心清洗（如过滤年报、去重）仅在内存中进行。
+        自动为每条记录匹配并合并股票名称。
         """
         all_merged_data = []
 
-        # TODO: 下载基础数据，然后同时支持输入股票代码和股票名称。self._fetch_and_save()也要一块修改
-
         for code in ts_codes:
-            # 1. 获取原始数据 (基于 force_download 参数决定走网络还是走本地)
-            # TODO: 需要的表格应从外部传入，
+            # 1. 获取原始数据
             income = self._get_raw_data(code, 'income', force_download)
             balance = self._get_raw_data(code, 'balancesheet', force_download)
 
             if income.empty or balance.empty:
-                print(f"  Warning: Missing data for {code}, skipping.")
+                print(f"  [Warning] 缺失 {code} 的数据，跳过组装。")
                 continue
 
-            # 2. 内存中的清洗与对齐 (绝不污染本地存的原始文件)
-            # 去重：Tushare同一期报表可能有更正公告，保留第一次或最后一次
+            # 2. 内存清洗与对齐
             income = income.drop_duplicates(subset=['end_date'], keep='first')
             balance = balance.drop_duplicates(subset=['end_date'], keep='first')
 
-            # 外连接合并
+            # 合并利润表与资产负债表
             df_merged = pd.merge(income, balance, on=['ts_code', 'end_date'], how='outer')
+
+            # --- 新增逻辑：通过映射字典合并股票名称 ---
+            # 如果映射表中找不到对应的代码，则保留原代码作为占位符
+            df_merged['name'] = df_merged['ts_code'].map(self.name_map).fillna(df_merged['ts_code'])
 
             # 过滤出年报
             df_merged['end_date'] = df_merged['end_date'].astype(str)
@@ -90,11 +69,13 @@ class DataEngine:
         if not all_merged_data:
             return FinancialPayload(ts_codes=ts_codes)
 
-        # 3. 组装终极数据立方体 (The Data Cube)
+        # 3. 组装终极数据立方体
         final_df = pd.concat(all_merged_data, ignore_index=True)
         final_df['year'] = pd.to_datetime(final_df['end_date']).dt.year
 
+        # 将 'ts_code' 和 'year' 设为索引，'name' 留在列中方便随时调用
         final_df.set_index(['ts_code', 'year'], inplace=True)
         final_df.sort_index(inplace=True)
 
         return FinancialPayload(ts_codes=ts_codes, data=final_df)
+    
